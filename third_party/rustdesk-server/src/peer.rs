@@ -22,6 +22,10 @@ pub const IP_CHANGE_DUR: u64 = 180;
 pub const IP_CHANGE_DUR_X2: u64 = IP_CHANGE_DUR * 2;
 pub const DAY_SECONDS: u64 = 3600 * 24;
 pub const IP_BLOCK_DUR: u64 = 60;
+/// How long after its last registration a peer is still considered online.
+/// `RendezvousServer` uses the same window for punch-hole requests and
+/// `OnlineRequest`; `online_peers()` uses it for the console's device list.
+pub(crate) const REG_TIMEOUT: i64 = 30_000;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub(crate) struct PeerInfo {
@@ -177,4 +181,72 @@ impl PeerMap {
     pub(crate) async fn is_in_memory(&self, id: &str) -> bool {
         self.map.read().await.contains_key(id)
     }
+
+    /// Make this map the one `online_peers()` reads. The returned guard clears
+    /// the slot on drop, so a stopped (or failed) server never leaves a stale
+    /// map behind for the console to read.
+    pub(crate) fn publish(&self) -> LivePeersGuard {
+        *LIVE_PEERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.map.clone());
+        LivePeersGuard(self.map.clone())
+    }
+}
+
+/// One peer that hbbs currently considers online.
+#[derive(Debug, Clone, Serialize)]
+pub struct OnlinePeer {
+    pub id: String,
+    pub ip: String,
+    /// Seconds since this peer's last registration/heartbeat.
+    pub last_seen_s: u64,
+}
+
+lazy_static::lazy_static! {
+    /// The in-memory peer map of the hbbs instance that is running right now.
+    /// Only peers that actually registered in this process are in it: entries
+    /// loaded from the database for offline devices carry an expired
+    /// `last_reg_time` and are filtered out by `online_peers()`.
+    static ref LIVE_PEERS: std::sync::Mutex<Option<Arc<RwLock<HashMap<String, LockPeer>>>>> =
+        std::sync::Mutex::new(None);
+}
+
+/// Clears `LIVE_PEERS` when the hbbs instance that published it goes away.
+pub(crate) struct LivePeersGuard(Arc<RwLock<HashMap<String, LockPeer>>>);
+
+impl Drop for LivePeersGuard {
+    fn drop(&mut self) {
+        let mut slot = LIVE_PEERS.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &self.0)) {
+            *slot = None;
+        }
+    }
+}
+
+/// The peers hbbs currently considers online (registered within
+/// `REG_TIMEOUT`), sorted by device ID. Empty while hbbs is not running.
+pub async fn online_peers() -> Vec<OnlinePeer> {
+    let live = { LIVE_PEERS.lock().unwrap_or_else(|e| e.into_inner()).clone() };
+    let map = match live {
+        Some(map) => map,
+        None => return Vec::new(),
+    };
+    // Snapshot the map under its read lock, then read each peer without
+    // holding the map lock: the server updates entries concurrently.
+    let entries: Vec<(String, LockPeer)> = {
+        let map = map.read().await;
+        map.iter().map(|(id, peer)| (id.clone(), peer.clone())).collect()
+    };
+    let mut out = Vec::new();
+    for (id, peer) in entries {
+        let peer = peer.read().await;
+        let elapsed = peer.last_reg_time.elapsed().as_millis() as i64;
+        if elapsed < REG_TIMEOUT {
+            out.push(OnlinePeer {
+                id,
+                ip: hbb_common::try_into_v4(peer.socket_addr).ip().to_string(),
+                last_seen_s: (elapsed as u64) / 1000,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
 }

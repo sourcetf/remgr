@@ -146,6 +146,17 @@ sh scripts/preflight.sh                                             # 逐项核�
   上游拒绝登录等失败会写在「最近错误」里，重连按 1s→30s 退避（认证失败后固定 30s，不会风暴）。
 - 只支持 `tcp`/`udp` 代理；http/https/stcp/xtcp 在配置校验阶段就会报错，不会半途失败。
 
+## RustDesk 在线设备
+
+控制台可以看到**当前在线的 RustDesk 设备 ID**：
+
+- 总览页 RustDesk 卡片的「在线设备」一栏列出在线设备 ID（`N 台：id1, id2 …`）；
+- RustDesk 页的「📱 在线设备」表格逐台列出 **设备 ID / IP / 最近心跳**，随控制台每 10 秒轮询自动刷新。
+- 数据来源：`/api/status` 的 `services.rustdesk.online_peers`（`[{id, ip, last_seen_s}]`）与 `online_count`。
+- 「在线」的判定与 hbbs 自己一致：设备在 **30 秒**内（`REG_TIMEOUT`）向 hbbs 发过注册/心跳
+  （`RegisterPeer`/`RegisterPk`）即在线——这正是 hbbs 用来回答 `OnlineRequest` 和放行打洞请求的同一窗口。
+  进程启动时从 `db_v2.sqlite3` 读出的历史设备（没有本进程内的注册心跳）不会显示为在线；hbbs 停止时列表清空。
+
 ## 控制台可配置项（控制台自身）
 
 > `/var/run/remgr/initial_password` 只在**首次启动写入一次**（那时口令哈希还是空的），它记录的是**引导口令**；

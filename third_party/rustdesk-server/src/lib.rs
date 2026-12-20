@@ -8,6 +8,7 @@ pub use rendezvous_server::*;
 pub mod common;
 mod database;
 mod peer;
+pub use peer::{online_peers, OnlinePeer};
 mod version;
 mod relay_server;
 pub use relay_server::*;

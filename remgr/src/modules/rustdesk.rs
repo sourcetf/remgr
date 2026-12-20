@@ -271,6 +271,11 @@ impl super::ServiceModule for RustDeskModule {
         let using_disk = configured.is_empty() || configured == disk_pub || configured == disk_sk;
         let public_key = if using_disk { disk_pub } else { String::new() };
         let key_set = running || !configured.is_empty() || !public_key.is_empty();
+        // Devices hbbs has heard from within its online window (REG_TIMEOUT in
+        // the vendored server). Only meaningful while hbbs is running; the list
+        // is empty otherwise (the published map is cleared when it stops).
+        let online = if running { hbbs::online_peers().await } else { Vec::new() };
+        let online_count = online.len();
         serde_json::json!({
             "enabled": cfg.enabled,
             "running": running,
@@ -284,6 +289,8 @@ impl super::ServiceModule for RustDeskModule {
             // is set, and operators edit the key in the config form
             "public_key": public_key,
             "key_set": key_set,
+            "online_count": online_count,
+            "online_peers": online,
         })
     }
 

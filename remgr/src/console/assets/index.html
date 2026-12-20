@@ -310,6 +310,12 @@ function kvCell(label, value){
 function kvWarn(label, value){
   return `<div class="kv warn"><div class="l">${esc(label)}</div><div class="v">${esc(val(value))}</div></div>`;
 }
+/// The RustDesk device IDs currently online, for the dashboard summary cell.
+function onlinePeerIds(rd){
+  const peers=rd.online_peers||[];
+  const n=rd.online_count??peers.length;
+  return peers.length ? n+' 台：'+peers.map(p=>p.id).join(', ') : n+' 台';
+}
 function svcCard(name, running, enabled, kvs, extraButtons='', warnText=''){
   // A disabled module cannot be started by the checkbox path, but the server's
   // start action clears the flag itself — so 启动 stays clickable and the card
@@ -360,6 +366,7 @@ function renderDashboard(){
   html += svcCard('rustdesk', rd.running, rd.enabled, [
     ['中继端口 (hbbr)', rd.relay_port],['ID 端口 (hbbs)', rd.hbbs_port],
     ['服务器 Key', rd.key_set?'已设置':'未设置'],
+    ['在线设备', onlinePeerIds(rd)],
   ]);
   const fp=sv.frps||{};
   html += svcCard('frps', fp.running, fp.enabled, [
@@ -410,13 +417,19 @@ function renderServiceTabs(){
     ]);
   const rd=s.rustdesk||{};
   const pub=rd.public_key||'';
+  const onlinePeers=rd.online_peers||[];
   el('tab-rustdesk').innerHTML =
     svcCard('rustdesk', rd.running, rd.enabled, [
       ['中继端口 (hbbr)', rd.relay_port],['ID 端口 (hbbs)', rd.hbbs_port],
       ['NAT 测试端口', rd.nat_test_port],['WebSocket 端口', rd.websocket_port],
       ['中继 WebSocket 端口', rd.relay_websocket_port],
       ['Key', rd.key_set?'已设置':'未设置'],
-    ]) + `<div class="card"><h3>🔑 服务器公钥</h3>
+      ['在线设备', rd.online_count??onlinePeers.length],
+    ]) + `<div class="card"><h3>📱 在线设备 (${onlinePeers.length})</h3>`+
+      proxyTable(onlinePeers.map(p=>[p.id, p.ip, (p.last_seen_s??0)+' 秒前']),
+        ['设备 ID','IP','最近心跳'],'暂无在线设备')+
+      `<p style="color:var(--tx2);font-size:12px;margin-top:8px">设备在最近 30 秒内向 hbbs 注册/心跳才计为在线；列表随控制台每 10 秒自动刷新。</p></div>`+
+      `<div class="card"><h3>🔑 服务器公钥</h3>
       <p style="color:var(--tx2);font-size:12px;margin-bottom:8px">客户端「ID/中继服务器」配置中的 Key 填此值</p>`+
       (pub?`<input readonly value="${esc(pub)}" onclick="selectText(this)" style="font-family:monospace;font-size:12px">`
           :`<p style="color:var(--yellow);font-size:12px">未提供：配置里的 Key 是自定义值（不是本机磁盘密钥），服务端不返回对应的公钥。
