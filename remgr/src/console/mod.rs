@@ -642,6 +642,42 @@ async fn console_apply(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// Build the console's TLS server configuration.
+///
+/// Policy: TLS 1.3 only, and `TLS_CHACHA20_POLY1305_SHA256` as the only cipher
+/// suite. `RustlsConfig::from_pem_file` would use rustls' defaults, which also
+/// offer TLS 1.2 and the AES-GCM suites. ALPN has to be set explicitly here:
+/// `RustlsConfig::from_config` does not add it (unlike the PEM loader).
+fn console_tls_config(cert_path: &str, key_path: &str) -> anyhow::Result<Arc<rustls::ServerConfig>> {
+    let mut cert_rd = std::io::BufReader::new(
+        std::fs::File::open(cert_path).map_err(|e| anyhow::anyhow!("open {cert_path}: {e}"))?,
+    );
+    let certs: Vec<rustls_pki_types::CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_rd)
+        .collect::<Result<_, _>>()
+        .map_err(|e| anyhow::anyhow!("parse {cert_path}: {e}"))?;
+    if certs.is_empty() {
+        anyhow::bail!("no certificate found in {cert_path}");
+    }
+    let mut key_rd = std::io::BufReader::new(
+        std::fs::File::open(key_path).map_err(|e| anyhow::anyhow!("open {key_path}: {e}"))?,
+    );
+    let key = rustls_pemfile::private_key(&mut key_rd)
+        .map_err(|e| anyhow::anyhow!("parse {key_path}: {e}"))?
+        .ok_or_else(|| anyhow::anyhow!("no private key found in {key_path}"))?;
+
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites =
+        vec![rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256];
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| anyhow::anyhow!("enable TLS 1.3: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| anyhow::anyhow!("certificate and key do not match: {e}"))?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
 /// Bind the console listening socket and, when TLS is enabled, load its key pair.
 pub async fn prepare_console(cfg: &crate::config::ConsoleConfig) -> anyhow::Result<PreparedConsole> {
     let addr: std::net::SocketAddr = format!("0.0.0.0:{}", cfg.port).parse()?;
@@ -651,15 +687,14 @@ pub async fn prepare_console(cfg: &crate::config::ConsoleConfig) -> anyhow::Resu
         .map_err(|e| anyhow::Error::new(e).context(format!("bind {addr}")))?;
     listener.set_nonblocking(true)?;
     if cfg.tls {
-        let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cfg.tls_cert, &cfg.tls_key)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "load TLS certificate {} and key {}: {e}",
-                    cfg.tls_cert,
-                    cfg.tls_key
-                )
-            })?;
+        let config = console_tls_config(&cfg.tls_cert, &cfg.tls_key).map_err(|e| {
+            anyhow::anyhow!(
+                "load TLS certificate {} and key {}: {e:#}",
+                cfg.tls_cert,
+                cfg.tls_key
+            )
+        })?;
+        let tls = axum_server::tls_rustls::RustlsConfig::from_config(config);
         return Ok(PreparedConsole::Tls(listener, tls));
     }
     Ok(PreparedConsole::Plain(listener))
@@ -1270,4 +1305,39 @@ async fn certs_upload(State(state): State<Arc<AppState>>, Json(req): Json<CertUp
 
 fn api_error(code: StatusCode, msg: &str) -> Response {
     (code, Json(json!({"error": msg}))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The console listener must offer TLS 1.3 with TLS_CHACHA20_POLY1305_SHA256
+    /// and nothing else: no TLS 1.2, no AES suites, no other TLS 1.3 suites.
+    #[test]
+    fn console_tls_is_tls13_chacha20_only() {
+        let dir = std::env::temp_dir().join(format!("remgr-console-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, key_pair.serialize_pem()).unwrap();
+
+        let cfg = console_tls_config(cert_path.to_str().unwrap(), key_path.to_str().unwrap()).unwrap();
+        let suites: Vec<_> = cfg
+            .crypto_provider()
+            .cipher_suites
+            .iter()
+            .map(|s| s.suite())
+            .collect();
+        assert_eq!(
+            suites,
+            vec![rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256]
+        );
+        assert!(cfg.alpn_protocols.iter().any(|p| p.as_slice() == b"h2".as_slice()));
+        assert!(cfg.alpn_protocols.iter().any(|p| p.as_slice() == b"http/1.1".as_slice()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
