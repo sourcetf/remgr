@@ -472,7 +472,10 @@ jobs:
           # the graceful shutdown ran, which is the Windows half of the
           # cross-platform work (the unix half is SIGTERM).
           # The first boot mints a self-signed certificate and switches the
-          # console to HTTPS, so curl -k is used. Windows ships curl.exe.
+          # console to HTTPS. The console serves TLS 1.3 with
+          # TLS_CHACHA20_POLY1305_SHA256 only, which Windows' Schannel-based
+          # curl.exe cannot negotiate, so this smoke test talks to it through
+          # Python's ssl module (OpenSSL) instead.
           # REMGR_HOME pins the whole layout to a scratch tree, which is what
           # proves the ported paths (ProgramData/lib, run, log) work here.
           # NB: not `$home` — PowerShell's $HOME is a read-only automatic variable.
@@ -505,6 +508,38 @@ jobs:
           enabled = false
           "@ | Set-Content -Path (Join-Path $runRoot 'config.toml') -Encoding ascii
 
+          # probe: exit 0 once the console answers GET / with 200; login: print
+          # the HTTP status of POST /api/login. The certificate is the
+          # first-boot self-signed one, so verification is off.
+          $smoke = @'
+          import ssl, sys, urllib.error, urllib.request
+
+          ctx = ssl.create_default_context()
+          ctx.check_hostname = False
+          ctx.verify_mode = ssl.CERT_NONE
+
+          base = "https://127.0.0.1:9443"
+          if sys.argv[1] == "probe":
+              try:
+                  with urllib.request.urlopen(base + "/", context=ctx, timeout=5) as r:
+                      sys.exit(0 if r.status == 200 else 1)
+              except Exception:
+                  sys.exit(1)
+          else:
+              req = urllib.request.Request(
+                  base + "/api/login",
+                  data=b'{"username":"admin","password":"admin"}',
+                  headers={"content-type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, context=ctx, timeout=10) as r:
+                      print(r.status)
+              except urllib.error.HTTPError as e:
+                  print(e.code)
+          '@
+          Set-Content -Path (Join-Path $runRoot 'smoke.py') -Value $smoke -Encoding ascii
+
           $p = Start-Process -FilePath .\target\release\remgr.exe `
                  -ArgumentList '--config', (Join-Path $runRoot 'config.toml') `
                  -PassThru -RedirectStandardOutput (Join-Path $runRoot 'out.log') `
@@ -513,10 +548,7 @@ jobs:
             $ok = $false
             for ($i = 0; $i -lt 60; $i++) {
               if ($p.HasExited) { throw "process died early (exit $($p.ExitCode))" }
-              # NUL, not $null: PowerShell 7 passes $null to a native command as an
-              # EMPTY argument, so `curl.exe -o $null` fails with "Failed to open
-              # the file ''" and this loop would never see a working console.
-              & curl.exe -kfs -o NUL 'https://127.0.0.1:9443/' 2>$null
+              & python (Join-Path $runRoot 'smoke.py') probe 2>$null
               if ($LASTEXITCODE -eq 0) { $ok = $true; break }
               Start-Sleep -Milliseconds 500
             }
@@ -528,9 +560,7 @@ jobs:
               throw "console never came up"
             }
 
-            $body = '{"username":"admin","password":"admin"}'
-            $code = & curl.exe -ks -o NUL -w '%{http_code}' -X POST 'https://127.0.0.1:9443/api/login' `
-                      -H 'content-type: application/json' -d $body
+            $code = (& python (Join-Path $runRoot 'smoke.py') login).Trim()
             if ($code -ne '200') { throw "login returned $code" }
 
             $log = Get-Content -Raw (Join-Path $runRoot 'out.log')
